@@ -19,6 +19,9 @@ from .exceptions import SecurityError
 from .runtime import Context
 from .runtime import Undefined
 
+if t.TYPE_CHECKING:
+    from .path_sandbox import PathPolicy
+
 F = t.TypeVar("F", bound=t.Callable[..., t.Any])
 
 #: maximum number of items a range may produce
@@ -239,11 +242,27 @@ class SandboxedEnvironment(Environment):
     #: .. versionadded:: 2.6
     intercepted_unops: frozenset[str] = frozenset()
 
-    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+    def __init__(
+        self,
+        *args: t.Any,
+        path_policy: t.Optional["PathPolicy"] = None,
+        **kwargs: t.Any,
+    ) -> None:
+        """Initialize a sandboxed environment.
+
+        Args:
+            path_policy: Optional PathPolicy for file access control.
+            *args, **kwargs: Passed to parent Environment class.
+        """
         super().__init__(*args, **kwargs)
         self.globals["range"] = safe_range
         self.binop_table = self.default_binop_table.copy()
         self.unop_table = self.default_unop_table.copy()
+        
+        # Path sandboxing support
+        self.path_policy = path_policy
+        if self.path_policy:
+            self.path_policy.validate()
 
     def is_safe_attribute(self, obj: t.Any, attr: str, value: t.Any) -> bool:
         """The sandboxed environment will call this method to check if the
@@ -264,6 +283,94 @@ class SandboxedEnvironment(Environment):
         return not (
             getattr(obj, "unsafe_callable", False) or getattr(obj, "alters_data", False)
         )
+
+    def is_read_path_allowed(self, path: str) -> bool:
+        """Check if a path is allowed for reading.
+
+        Args:
+            path: The path to check.
+
+        Returns:
+            True if reading is allowed, False otherwise.
+        """
+        if not self.path_policy:
+            return False
+        
+        try:
+            from .path_sandbox import validate_read_path
+            validate_read_path(path, self.path_policy)
+            return True
+        except Exception:
+            return False
+
+    def is_write_path_allowed(self, path: str) -> bool:
+        """Check if a path is allowed for writing.
+
+        Args:
+            path: The path to check.
+
+        Returns:
+            True if writing is allowed, False otherwise.
+        """
+        if not self.path_policy:
+            return False
+        
+        try:
+            from .path_sandbox import validate_write_path
+            validate_write_path(path, self.path_policy)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def apply_seccomp_filter(mode: t.Optional[int] = None) -> None:
+        """Apply seccomp filtering to restrict system calls.
+
+        This is a static method that applies seccomp filtering to the entire
+        process. It must be called before rendering untrusted templates.
+
+        Args:
+            mode: The seccomp mode (1=MINIMAL, 2=BROAD). Defaults to MINIMAL.
+
+        Raises:
+            SecurityError: If seccomp filtering fails or is not available.
+
+        Example:
+            >>> SandboxedEnvironment.apply_seccomp_filter(1)  # MINIMAL
+            >>> env = SandboxedEnvironment()
+            >>> template = env.from_string("{{ name }}")
+            >>> print(template.render(name="World"))
+        """
+        try:
+            from .seccomp import apply_seccomp_filter, SeccompMode
+            if mode is None:
+                mode = SeccompMode.MINIMAL
+            apply_seccomp_filter(mode)
+        except ImportError:
+            raise SecurityError(
+                "Seccomp module not available. "
+                "Install libseccomp: apt install libseccomp2 libseccomp-dev"
+            )
+        except Exception as e:
+            raise SecurityError(f"Seccomp filtering failed: {e}")
+
+    @staticmethod
+    def get_allowed_syscalls(mode: t.Optional[int] = None) -> t.List[str]:
+        """Get the list of allowed system calls for a given seccomp mode.
+
+        Args:
+            mode: The seccomp mode (1=MINIMAL, 2=BROAD). Defaults to MINIMAL.
+
+        Returns:
+            List of allowed syscall names.
+        """
+        try:
+            from .seccomp import get_allowed_syscalls, SeccompMode
+            if mode is None:
+                mode = SeccompMode.MINIMAL
+            return get_allowed_syscalls(mode)
+        except ImportError:
+            return []
 
     def call_binop(
         self, context: Context, operator: str, left: t.Any, right: t.Any
